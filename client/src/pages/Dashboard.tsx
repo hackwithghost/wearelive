@@ -39,8 +39,9 @@ export default function Dashboard() {
         const { latitude, longitude } = position.coords;
         setCurrentPos({ lat: latitude, lng: longitude });
         
-        if (isConnected) {
+        if (isConnected && activeShare) {
           send(WS_EVENTS.LOCATION_UPDATE, {
+            token: activeShare.shareToken,
             lat: latitude,
             lng: longitude
           });
