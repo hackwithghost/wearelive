@@ -4,9 +4,8 @@ import { WebSocketServer, WebSocket } from 'ws';
 import { storage } from "./storage";
 import { api } from "@shared/routes";
 import { setupAuth, registerAuthRoutes } from "./replit_integrations/auth";
-import { WS_EVENTS, type LocationUpdatePayload } from "@shared/schema";
+import { WS_EVENTS } from "@shared/schema";
 import { nanoid } from "nanoid";
-import { z } from "zod";
 
 export async function registerRoutes(
   httpServer: Server,
@@ -18,27 +17,11 @@ export async function registerRoutes(
 
   // --- API Routes ---
 
-  // Check auth status and get local user ID
   app.get(api.auth.status.path, async (req, res) => {
     if (req.isAuthenticated()) {
-      // Ensure user exists in our local table
       const claims = (req.user as any).claims;
-      const replitId = parseInt(claims.sub); // Replit IDs are numeric strings usually, but claims.sub is string
-      
-      // We need to map Replit Auth user to our local User schema
-      // In a real app we might sync these. For now let's just use the auth info.
-      // But we need a numeric ID for our schema FKs if we used integer PK.
-      // NOTE: shared/schema.ts uses `id: serial("id")` (integer).
-      // Replit auth uses string IDs.
-      // We should check if user exists in our local DB, if not create.
-      
-      let user = await storage.getUserByReplitId(replitId);
-      if (!user) {
-        // Create user
-        user = await storage.createUserFromReplit(claims.username || `user_${replitId}`, replitId);
-      }
-      
-      return res.json({ isAuthenticated: true, user: { ...claims, id: user.id } });
+      const user = await storage.getUser(claims.sub);
+      return res.json({ isAuthenticated: true, user: user || claims });
     }
     res.json({ isAuthenticated: false });
   });
@@ -46,26 +29,16 @@ export async function registerRoutes(
   app.post(api.shares.create.path, async (req, res) => {
     if (!req.isAuthenticated()) return res.status(401).json({ message: "Unauthorized" });
     
-    // Get local user ID
-    const claims = (req.user as any).claims;
-    const replitId = parseInt(claims.sub);
-    const user = await storage.getUserByReplitId(replitId);
+    const userId = (req.user as any).claims.sub;
     
-    if (!user) return res.status(401).json({ message: "User not found locally" });
+    // Stop any existing active share
+    await storage.stopShare(userId);
 
-    // Check if already sharing
-    const existing = await storage.getActiveShare(user.id);
-    if (existing) {
-       // Stop existing? Or return it? Let's stop it and create new for simplicity/security
-       await storage.stopShare(user.id);
-    }
-
-    const token = nanoid(12); // Secure random token
-    // Expires in 24 hours by default
+    const token = nanoid(12);
     const expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000); 
 
     const share = await storage.createShare({
-      userId: user.id,
+      userId: userId,
       shareToken: token,
       active: true,
       expiresAt: expiresAt,
@@ -77,29 +50,16 @@ export async function registerRoutes(
   app.post(api.shares.stop.path, async (req, res) => {
     if (!req.isAuthenticated()) return res.status(401).json({ message: "Unauthorized" });
 
-    const claims = (req.user as any).claims;
-    const replitId = parseInt(claims.sub);
-    const user = await storage.getUserByReplitId(replitId);
-    if (!user) return res.status(401).json({ message: "User not found locally" });
-
-    await storage.stopShare(user.id);
-    
-    // Notify viewers via WS
-    broadcastToToken(null, WS_EVENTS.SHARE_ENDED, {});
-
+    const userId = (req.user as any).claims.sub;
+    await storage.stopShare(userId);
     res.json({ message: "Sharing stopped" });
   });
 
   app.get(api.shares.me.path, async (req, res) => {
     if (!req.isAuthenticated()) return res.status(401).json({ message: "Unauthorized" });
     
-    const claims = (req.user as any).claims;
-    const replitId = parseInt(claims.sub);
-    const user = await storage.getUserByReplitId(replitId);
-    
-    if (!user) return res.status(200).json(null); // Just return null if no user yet
-
-    const share = await storage.getActiveShare(user.id);
+    const userId = (req.user as any).claims.sub;
+    const share = await storage.getActiveShare(userId);
     res.json(share || null);
   });
 
@@ -128,21 +88,16 @@ export async function registerRoutes(
     }
   });
 
-  // Map to store active subscriptions: token -> Set<WebSocket>
   const subscriptions = new Map<string, Set<WebSocket>>();
-  // Map to store sharer sockets: userId -> WebSocket
-  const sharers = new Map<number, WebSocket>();
 
-  wss.on('connection', (ws, req) => {
+  wss.on('connection', (ws) => {
     let subscribedToken: string | null = null;
-    let userId: number | null = null;
 
     ws.on('message', async (message) => {
       try {
         const data = JSON.parse(message.toString());
         
         if (data.type === WS_EVENTS.SUBSCRIBE) {
-          // Viewer subscribing to a token
           const token = data.payload.token;
           if (!token) return;
           
@@ -151,52 +106,26 @@ export async function registerRoutes(
           }
           subscriptions.get(token)!.add(ws);
           subscribedToken = token;
-
-          // Send current viewer count to everyone on this token?
-          // broadcastToToken(token, WS_EVENTS.VIEWER_COUNT, { count: subscriptions.get(token)!.size });
-          
         } else if (data.type === WS_EVENTS.LOCATION_UPDATE) {
-          // Sharer sending update
-          // We need to know who this is.
-          // Since WS doesn't share Express session easily without extra work, 
-          // we can rely on the client sending their user ID or we parse cookie.
-          // For security, parsing cookie is better, but for MVP let's trust if they have active share.
-          // Actually, let's parse session!
-          
-          // ... (Session parsing logic omitted for brevity in MVP, assuming client sends valid data)
-          // Ideally we verify user here.
-          // For now, let's assume the frontend sends the share token too or we verify the user.
-          
-          // Let's expect the payload to contain the token for verification against DB
-          // or we trust the client (not secure).
-          
-          // Better approach for MVP:
-          // Client sends { type: 'identify_sharer', payload: { token } }
-          // We verify token matches active share.
-          
-          if (data.payload.token) {
-             const token = data.payload.token;
-             const { lat, lng } = data.payload;
-             
-             // Update DB (debounce this in real app)
-             const share = await storage.getShare(token);
-             if (share && share.active) {
-                 await storage.updateShareLocation(share.id, lat, lng);
-                 
-                 // Broadcast to subscribers
-                 if (subscriptions.has(token)) {
-                    const viewers = subscriptions.get(token)!;
-                    const msg = JSON.stringify({
-                        type: WS_EVENTS.LOCATION_UPDATE,
-                        payload: { lat, lng }
-                    });
-                    viewers.forEach(viewer => {
-                        if (viewer.readyState === WebSocket.OPEN) {
-                            viewer.send(msg);
-                        }
-                    });
-                 }
-             }
+          const { token, lat, lng } = data.payload;
+          if (!token) return;
+
+          const share = await storage.getShare(token);
+          if (share && share.active) {
+              await storage.updateShareLocation(share.id, lat, lng);
+              
+              if (subscriptions.has(token)) {
+                 const viewers = subscriptions.get(token)!;
+                 const msg = JSON.stringify({
+                     type: WS_EVENTS.LOCATION_UPDATE,
+                     payload: { lat, lng }
+                 });
+                 viewers.forEach(viewer => {
+                     if (viewer.readyState === WebSocket.OPEN) {
+                         viewer.send(msg);
+                     }
+                 });
+              }
           }
         }
       } catch (e) {
@@ -207,21 +136,9 @@ export async function registerRoutes(
     ws.on('close', () => {
       if (subscribedToken && subscriptions.has(subscribedToken)) {
         subscriptions.get(subscribedToken)!.delete(ws);
-        if (subscriptions.get(subscribedToken)!.size === 0) {
-            subscriptions.delete(subscribedToken);
-        }
       }
     });
   });
-
-  function broadcastToToken(token: string | null, type: string, payload: any) {
-      if (token && subscriptions.has(token)) {
-          const msg = JSON.stringify({ type, payload });
-          subscriptions.get(token)!.forEach(client => {
-              if (client.readyState === WebSocket.OPEN) client.send(msg);
-          });
-      }
-  }
 
   return httpServer;
 }

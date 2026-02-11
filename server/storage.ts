@@ -1,18 +1,38 @@
 import { db } from "./db";
-import { locationShares, type InsertLocationShare, type LocationShare, users } from "@shared/schema";
+import { locationShares, type InsertLocationShare, type LocationShare, users, type User } from "@shared/schema";
 import { eq, and, desc } from "drizzle-orm";
 
 export interface IStorage {
   createShare(share: InsertLocationShare): Promise<LocationShare>;
   getShare(token: string): Promise<LocationShare | undefined>;
-  getActiveShare(userId: number): Promise<LocationShare | undefined>;
-  stopShare(userId: number): Promise<void>;
+  getActiveShare(userId: string): Promise<LocationShare | undefined>;
+  stopShare(userId: string): Promise<void>;
   updateShareLocation(shareId: number, lat: number, lng: number): Promise<void>;
-  getUserByReplitId(replitId: number): Promise<{id: number} | undefined>;
-  createUserFromReplit(username: string, replitId: number): Promise<{id: number}>;
+  getUser(id: string): Promise<User | undefined>;
+  upsertUser(user: any): Promise<User>;
 }
 
 export class DatabaseStorage implements IStorage {
+  async getUser(id: string): Promise<User | undefined> {
+    const [user] = await db.select().from(users).where(eq(users.id, id));
+    return user;
+  }
+
+  async upsertUser(userData: any): Promise<User> {
+    const [user] = await db
+      .insert(users)
+      .values(userData)
+      .onConflictDoUpdate({
+        target: users.id,
+        set: {
+          ...userData,
+          updatedAt: new Date(),
+        },
+      })
+      .returning();
+    return user;
+  }
+
   async createShare(share: InsertLocationShare): Promise<LocationShare> {
     const [newShare] = await db.insert(locationShares).values(share).returning();
     return newShare;
@@ -23,7 +43,7 @@ export class DatabaseStorage implements IStorage {
     return share;
   }
 
-  async getActiveShare(userId: number): Promise<LocationShare | undefined> {
+  async getActiveShare(userId: string): Promise<LocationShare | undefined> {
     const [share] = await db
       .select()
       .from(locationShares)
@@ -33,7 +53,7 @@ export class DatabaseStorage implements IStorage {
     return share;
   }
 
-  async stopShare(userId: number): Promise<void> {
+  async stopShare(userId: string): Promise<void> {
     await db
       .update(locationShares)
       .set({ active: false })
@@ -45,16 +65,6 @@ export class DatabaseStorage implements IStorage {
       .update(locationShares)
       .set({ lastLat: lat, lastLng: lng, lastUpdated: new Date() })
       .where(eq(locationShares.id, shareId));
-  }
-
-  async getUserByReplitId(replitId: number): Promise<{id: number} | undefined> {
-    const [user] = await db.select({ id: users.id }).from(users).where(eq(users.replitId, replitId));
-    return user;
-  }
-
-  async createUserFromReplit(username: string, replitId: number): Promise<{id: number}> {
-    const [user] = await db.insert(users).values({ username, replitId }).returning({ id: users.id });
-    return user;
   }
 }
 
